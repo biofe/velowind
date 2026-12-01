@@ -21,6 +21,46 @@ for device in DEVICES:
         RIDES[device][ride].append(file_type)
 
 
+class LazyDataDict(dict):
+    """Dict that loads its values on first access, using the key."""
+
+    def __init__(self):
+        super().__init__()
+
+    def __missing__(self, key):
+        value = self._loader(key)      # only runs if key isn't cached yet
+        self[key] = value              # cache it
+        return value
+
+    def _loader(self, ride):
+        dat = {}
+        zip = DATA_PATH / Path(ride[0], ride[1] + ".zip")
+        with zipfile.ZipFile(zip) as z:
+            ride_id = ride[1]
+            read = lambda name: pd.read_csv(io.BytesIO(z.read(f"{ride_id}/{name}")))
+            dat["acc"], dat["gps"], dat["snd"] = (
+                read("accel.csv"),
+                read("gps.csv"),
+                read("sound.csv"),
+            )
+            dat["meta"] = json.loads(z.read(f"{ride_id}/meta.json"))
+            names = set(z.namelist())
+            # Newer rides may also have gyroscope, barometer and the rider's annotations
+            dat["gyro"] = read("gyro.csv") if f"{ride_id}/gyro.csv" in names else None
+            dat["ann"] = (
+                read("annotations.csv")
+                if f"{ride_id}/annotations.csv" in names
+                else None
+            )
+            dat["pressure"] = (
+                read("pressure.csv") if f"{ride_id}/pressure.csv" in names else None
+            )
+
+            for k in ['acc', 'gps', 'snd', 'gyro', 'pressure']:
+                dat[k]["dt_ms"] = dat[k].loc[:, "t_utc_ms"] - dat[k].loc[0, "t_utc_ms"]
+        return dat
+
+
 class FileBase:
     def __init__(self):
         self.devices = os.listdir(DATA_PATH)
@@ -28,7 +68,7 @@ class FileBase:
         self.n_rides = 0
         # tuple containing first the device, then the ride id
         self._ride = None
-        self.dat = None
+        self.dat = LazyDataDict()
 
         for device in self.devices:
             self.rides[device] = {}
@@ -43,6 +83,20 @@ class FileBase:
         self.ride_list = [(d, r) for d in self.rides for r in self.rides[d]]
         self.n_rides = len(self.ride_list)
         self._iter = 0
+
+
+        rides = []
+        for ride in self:
+            with open(ride.json, "r") as f:
+                js = json.load(f)
+                js["bbox"] = {
+                    key: value for key, value in zip(["a", "b", "c", "d"], js["bbox"])
+                }
+            rides.append(pd.json_normalize(js))
+            rides[-1]["device"] = ride.ride[0]
+        self.summary = pd.concat(rides, ignore_index=True).set_index(
+            ["device", "ride_name"]
+        )
 
     def __getitem__(self, key):
         if isinstance(key, tuple):
@@ -122,88 +176,33 @@ class FileBase:
         else:
             raise ValueError("No ride selected")
 
-    def mk_plot(self):
-        fig = go.Figure(
-            go.Scattermap(
-                lat=gps.lat,
-                lon=gps.lon,
-                mode="markers",
-                marker=dict(
-                    size=5,
-                    color=gps.t / 60,
-                    colorscale="Turbo",
-                    showscale=True,
-                    colorbar=dict(title="min"),
-                ),
-                text=[
-                    f"{t / 60:.1f} min · {d / 1000:.2f} km"
-                    for t, d in zip(gps.t, gps.dist_m)
-                ],
-                hoverinfo="text",
-            )
-        )
-        fig.update_layout(
-            map=dict(
-                style="open-street-map",
-                center=dict(lat=gps.lat.mean(), lon=gps.lon.mean()),
-                zoom=13,
-            ),
-            height=550,
-            margin=dict(l=0, r=0, t=0, b=0),
-        )
-        return fig
-
-
-class Rides:
-    def __init__(self):
-        self.fb = FileBase()
-
-        rides = []
-        for ride in self.fb:
-            with open(ride.json, "r") as f:
-                js = json.load(f)
-                js["bbox"] = {
-                    key: value for key, value in zip(["a", "b", "c", "d"], js["bbox"])
-                }
-            rides.append(pd.json_normalize(js))
-            rides[-1]["device"] = ride.ride[0]
-        self.summary = pd.concat(rides, ignore_index=True).set_index(
-            ["device", "ride_name"]
-        )
-
-    def load(self, n=10):
-        cols = ["device", "ride_name"]
-        if n == "all":
-            rides = list(self.summary.index)
-        elif isinstance(n, int):
-            rides = list(self.summary.sample(n).index)
-        else:
-            rides = n
-
-        for ride in rides:
-            self.fb.ride = ride
-            dat = {}
-            with zipfile.ZipFile(self.fb.zip) as z:
-                ride = self.fb.ride[1]
-                read = lambda name: pd.read_csv(io.BytesIO(z.read(f"{ride}/{name}")))
-                dat["acc"], dat["gps"], dat["snd"] = (
-                    read("accel.csv"),
-                    read("gps.csv"),
-                    read("sound.csv"),
-                )
-                dat["meta"] = json.loads(z.read(f"{ride}/meta.json"))
-                names = set(z.namelist())
-                # Newer rides may also have gyroscope, barometer and the rider's annotations
-                dat["gyro"] = read("gyro.csv") if f"{ride}/gyro.csv" in names else None
-                dat["ann"] = (
-                    read("annotations.csv")
-                    if f"{ride}/annotations.csv" in names
-                    else None
-                )
-                dat["pressure"] = (
-                    read("pressure.csv") if f"{ride}/pressure.csv" in names else None
-                )
-
-                for k in ['acc', 'gps', 'snd', 'gyro', 'pressure']:
-                    dat[k]["dt_ms"] = dat[k].loc[:, "t_utc_ms"] - dat[k].loc[0, "t_utc_ms"]
-            self.fb.dat = dat
+    # def mk_plot(self):
+    #     fig = go.Figure(
+    #         go.Scattermap(
+    #             lat=gps.lat,
+    #             lon=gps.lon,
+    #             mode="markers",
+    #             marker=dict(
+    #                 size=5,
+    #                 color=gps.t / 60,
+    #                 colorscale="Turbo",
+    #                 showscale=True,
+    #                 colorbar=dict(title="min"),
+    #             ),
+    #             text=[
+    #                 f"{t / 60:.1f} min · {d / 1000:.2f} km"
+    #                 for t, d in zip(gps.t, gps.dist_m)
+    #             ],
+    #             hoverinfo="text",
+    #         )
+    #     )
+    #     fig.update_layout(
+    #         map=dict(
+    #             style="open-street-map",
+    #             center=dict(lat=gps.lat.mean(), lon=gps.lon.mean()),
+    #             zoom=13,
+    #         ),
+    #         height=550,
+    #         margin=dict(l=0, r=0, t=0, b=0),
+    #     )
+    #     return fig
