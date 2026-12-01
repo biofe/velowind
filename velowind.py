@@ -61,7 +61,7 @@ class LazyDataDict(dict):
         return dat
 
 
-class FileBase:
+class Rides:
     def __init__(self):
         self.devices = os.listdir(DATA_PATH)
         self.rides = {}
