@@ -1,0 +1,209 @@
+import os
+from pathlib import Path
+import io, json, zipfile
+
+import numpy as np
+import pandas as pd
+from scipy import signal
+
+import plotly.graph_objects as go
+
+DATA_PATH = Path("data", "dataset")
+
+DEVICES = os.listdir(DATA_PATH)
+RIDES = {}
+for device in DEVICES:
+    RIDES[device] = {}
+    for f in os.listdir(DATA_PATH / device):
+        ride, file_type = f.split(".", 1)
+        if ride not in RIDES[device].keys():
+            RIDES[device][ride] = []
+        RIDES[device][ride].append(file_type)
+
+
+class FileBase:
+    def __init__(self):
+        self.devices = os.listdir(DATA_PATH)
+        self.rides = {}
+        self.n_rides = 0
+        # tuple containing first the device, then the ride id
+        self._ride = None
+        self.dat = None
+
+        for device in self.devices:
+            self.rides[device] = {}
+            for f in os.listdir(DATA_PATH / device):
+                ride, file_type = f.split(".", 1)
+                if ride not in self.rides[device].keys():
+                    self.rides[device][ride] = []
+                self.rides[device][ride].append(file_type)
+            self.n_rides += len(self.rides[device])
+
+        self.n_devices = len(self.devices)
+        self.ride_list = [(d, r) for d in self.rides for r in self.rides[d]]
+        self.n_rides = len(self.ride_list)
+        self._iter = 0
+
+    def __getitem__(self, key):
+        if isinstance(key, tuple):
+            if len(key) == 2:
+                return self.rides[key[0]][key[1]]
+            if len(key) == 1:
+                return self.rides[key[0]]
+            else:
+                raise KeyError("key must have 1 or 2 elements")
+        elif isinstance(key, str):
+            return self.rides[key]
+        else:
+            raise KeyError("key must be a string or a tuple of length 1 or 2")
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._iter == self.n_rides:
+            self._iter = 0
+            raise StopIteration
+        ride = self.ride_list[self._iter]
+        self._iter += 1
+        self.ride = ride
+        return self
+
+    def set_random(self):
+        device = np.random.choice(list(self.rides))
+        ride = np.random.choice(list(self.rides[device]))
+        self.ride = (device, ride)
+
+    @property
+    def ride(self):
+        return self._ride
+
+    @ride.setter
+    def ride(self, value):
+        device, ride = value
+        if device in self.rides and ride in self.rides[device]:
+            self._ride = (device, ride)
+        else:
+            raise ValueError(f"No dataset found for {device}/{ride}")
+
+    @property
+    def zip(self):
+        if self.ride is not None:
+            if "zip" in self[self.ride]:
+                return DATA_PATH / Path(self.ride[0], self.ride[1] + ".zip")
+            else:
+                raise FileNotFoundError(
+                    f"No zip file present for {self.ride[0]}/{self.ride[1]}"
+                )
+        else:
+            raise ValueError("No ride selected")
+
+    @property
+    def json(self):
+        if self.ride is not None:
+            if "json" in self[self.ride]:
+                return DATA_PATH / Path(self.ride[0], self.ride[1] + ".json")
+            else:
+                raise FileNotFoundError(
+                    f"No json file present for {self.ride[0]}/{self.ride[1]}"
+                )
+        else:
+            raise ValueError("No ride selected")
+
+    @property
+    def labels_csv(self):
+        if self.ride is not None:
+            if "labels.csv" in self[self.ride]:
+                return DATA_PATH / Path(self.ride[0], self.ride[1] + ".labels.csv")
+            else:
+                raise FileNotFoundError(
+                    f"No .labels.csv file present for {self.ride[0]}/{self.ride[1]}"
+                )
+        else:
+            raise ValueError("No ride selected")
+
+    def mk_plot(self):
+        fig = go.Figure(
+            go.Scattermap(
+                lat=gps.lat,
+                lon=gps.lon,
+                mode="markers",
+                marker=dict(
+                    size=5,
+                    color=gps.t / 60,
+                    colorscale="Turbo",
+                    showscale=True,
+                    colorbar=dict(title="min"),
+                ),
+                text=[
+                    f"{t / 60:.1f} min · {d / 1000:.2f} km"
+                    for t, d in zip(gps.t, gps.dist_m)
+                ],
+                hoverinfo="text",
+            )
+        )
+        fig.update_layout(
+            map=dict(
+                style="open-street-map",
+                center=dict(lat=gps.lat.mean(), lon=gps.lon.mean()),
+                zoom=13,
+            ),
+            height=550,
+            margin=dict(l=0, r=0, t=0, b=0),
+        )
+        return fig
+
+
+class Rides:
+    def __init__(self):
+        self.fb = FileBase()
+
+        rides = []
+        for ride in self.fb:
+            with open(ride.json, "r") as f:
+                js = json.load(f)
+                js["bbox"] = {
+                    key: value for key, value in zip(["a", "b", "c", "d"], js["bbox"])
+                }
+            rides.append(pd.json_normalize(js))
+            rides[-1]["device"] = ride.ride[0]
+        self.summary = pd.concat(rides, ignore_index=True).set_index(
+            ["device", "ride_name"]
+        )
+
+    def load(self, n=10):
+        cols = ["device", "ride_name"]
+        if n == "all":
+            rides = list(self.summary.index)
+        elif isinstance(n, int):
+            rides = list(self.summary.sample(n).index)
+        else:
+            rides = n
+
+        for ride in rides:
+            self.fb.ride = ride
+            dat = {}
+            with zipfile.ZipFile(self.fb.zip) as z:
+                ride = self.fb.ride[1]
+                read = lambda name: pd.read_csv(io.BytesIO(z.read(f"{ride}/{name}")))
+                dat["acc"], dat["gps"], dat["snd"] = (
+                    read("accel.csv"),
+                    read("gps.csv"),
+                    read("sound.csv"),
+                )
+                dat["meta"] = json.loads(z.read(f"{ride}/meta.json"))
+                names = set(z.namelist())
+                # Newer rides may also have gyroscope, barometer and the rider's annotations
+                dat["gyro"] = read("gyro.csv") if f"{ride}/gyro.csv" in names else None
+                dat["ann"] = (
+                    read("annotations.csv")
+                    if f"{ride}/annotations.csv" in names
+                    else None
+                )
+                dat["pressure"] = (
+                    read("pressure.csv") if f"{ride}/pressure.csv" in names else None
+                )
+
+                for k in ['acc', 'gps', 'snd', 'gyro', 'pressure']:
+                    dat[k]["dt_ms"] = dat[k].loc[:, "t_utc_ms"] - dat[k].loc[0, "t_utc_ms"]
+            self.fb.dat = dat
