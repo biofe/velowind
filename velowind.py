@@ -58,6 +58,18 @@ class LazyDataDict(dict):
 
             for k in ['acc', 'gps', 'snd', 'gyro', 'pressure']:
                 dat[k]["dt_ms"] = dat[k].loc[:, "t_utc_ms"] - dat[k].loc[0, "t_utc_ms"]
+
+            v = dat["gps"].speed_mps.values
+            dat["gps"]["dt_s"] = dat["gps"]["dt_ms"] / 1000
+            dat["gps"]["dist_m"] = np.r_[0, np.cumsum((v[1:] + v[:-1]) / 2 * np.diff(dat["gps"].dt_s.values))]
+            dat["gps"]["kmh"] = dat["gps"].speed_mps * 3.6
+            dat["gps"]["elev_m"] = dat["gps"].alt_m.rolling(15, center=True, min_periods=1).median()
+
+            to_dist = lambda t: np.interp(t, dat["gps"].dt_ms, dat["gps"].dist_m)
+            # to_kmh = lambda t: np.interp(t, dat["gps"].dt_s, dat["gps"].kmh) # Keep this line for later use
+            for sensor in ("acc", "snd"):
+                df = dat[sensor]
+                df["dist_m"] = to_dist(df.dt_ms)
         return dat
 
 
@@ -181,33 +193,34 @@ class Rides:
         else:
             raise ValueError("No ride selected")
 
-    # def mk_plot(self):
-    #     fig = go.Figure(
-    #         go.Scattermap(
-    #             lat=gps.lat,
-    #             lon=gps.lon,
-    #             mode="markers",
-    #             marker=dict(
-    #                 size=5,
-    #                 color=gps.t / 60,
-    #                 colorscale="Turbo",
-    #                 showscale=True,
-    #                 colorbar=dict(title="min"),
-    #             ),
-    #             text=[
-    #                 f"{t / 60:.1f} min · {d / 1000:.2f} km"
-    #                 for t, d in zip(gps.t, gps.dist_m)
-    #             ],
-    #             hoverinfo="text",
-    #         )
-    #     )
-    #     fig.update_layout(
-    #         map=dict(
-    #             style="open-street-map",
-    #             center=dict(lat=gps.lat.mean(), lon=gps.lon.mean()),
-    #             zoom=13,
-    #         ),
-    #         height=550,
-    #         margin=dict(l=0, r=0, t=0, b=0),
-    #     )
-    #     return fig
+    def mk_plot(self):
+        gps = self.data["gps"]
+        fig = go.Figure(
+            go.Scattermap(
+                lat=gps.lat,
+                lon=gps.lon,
+                mode="markers",
+                marker=dict(
+                    size=5,
+                    color=gps.dt_ms / 60_000,
+                    colorscale="Turbo",
+                    showscale=True,
+                    colorbar=dict(title="min"),
+                ),
+                text=[
+                    f"{t / 60_000:.1f} min · {d / 1000:.2f} km"
+                    for t, d in zip(gps.dt_ms, gps.dist_m)
+                ],
+                hoverinfo="text",
+            )
+        )
+        fig.update_layout(
+            map=dict(
+                style="open-street-map",
+                center=dict(lat=gps.lat.mean(), lon=gps.lon.mean()),
+                zoom=13,
+            ),
+            height=550,
+            margin=dict(l=0, r=0, t=0, b=0),
+        )
+        return fig
