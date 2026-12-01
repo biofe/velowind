@@ -68,7 +68,8 @@ class Rides:
         self.n_rides = 0
         # tuple containing first the device, then the ride id
         self._ride = None
-        self.dat = LazyDataDict()
+        self._dat = LazyDataDict()
+        self._init_done = False
 
         for device in self.devices:
             self.rides[device] = {}
@@ -97,6 +98,8 @@ class Rides:
         self.summary = pd.concat(rides, ignore_index=True).set_index(
             ["device", "ride_name"]
         )
+
+        self._init_done = True
 
     def __getitem__(self, key):
         if isinstance(key, tuple):
@@ -137,6 +140,8 @@ class Rides:
         device, ride = value
         if device in self.rides and ride in self.rides[device]:
             self._ride = (device, ride)
+            if self._init_done:
+                self.data = self._dat[self._ride]
         else:
             raise ValueError(f"No dataset found for {device}/{ride}")
 
