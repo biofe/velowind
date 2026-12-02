@@ -65,6 +65,8 @@ class LazyDataDict(dict):
             dat["gps"]["kmh"] = dat["gps"].speed_mps * 3.6
             dat["gps"]["elev_m"] = dat["gps"].alt_m.rolling(15, center=True, min_periods=1).median()
 
+            dat["acc"]["mag"] = np.sqrt(dat["acc"].ax**2 + dat["acc"].ay**2 + dat["acc"].az**2)
+
             to_dist = lambda t: np.interp(t, dat["gps"].dt_ms, dat["gps"].dist_m)
             # to_kmh = lambda t: np.interp(t, dat["gps"].dt_s, dat["gps"].kmh) # Keep this line for later use
             for sensor in ("acc", "snd"):
@@ -158,6 +160,10 @@ class Rides:
             raise ValueError(f"No dataset found for {device}/{ride}")
 
     @property
+    def name(self):
+        return "_".join(self.ride)
+
+    @property
     def zip(self):
         if self.ride is not None:
             if "zip" in self[self.ride]:
@@ -193,8 +199,17 @@ class Rides:
         else:
             raise ValueError("No ride selected")
 
-    def mk_plot(self):
-        gps = self.data["gps"]
+    def geo_output(self):
+        """Format gps and acc data for osm interface
+
+        returns {ride_id: (gps_df, acc_df)}
+        """
+        self._iter = 0
+        return {r.name: (r.data["gps"], r.data["acc"]) for r in self}
+
+
+    def mk_plot(self, color=None, label=None, palette=None, gps=None):
+        gps = gps if gps is not None else self.data["gps"]
         fig = go.Figure(
             go.Scattermap(
                 lat=gps.lat,
@@ -202,10 +217,10 @@ class Rides:
                 mode="markers",
                 marker=dict(
                     size=5,
-                    color=gps.dt_ms / 60_000,
-                    colorscale="Turbo",
+                    color=color if color is not None else gps.dt_ms / 60_000,
+                    colorscale=palette if palette is not None else "Turbo",
                     showscale=True,
-                    colorbar=dict(title="min"),
+                    colorbar=dict(title=label if label is not None else "min"),
                 ),
                 text=[
                     f"{t / 60_000:.1f} min · {d / 1000:.2f} km"
@@ -224,3 +239,30 @@ class Rides:
             margin=dict(l=0, r=0, t=0, b=0),
         )
         return fig
+
+
+
+### Code snippets
+
+# Plot accelerometer frequencies
+
+# acc = r.data["acc"]
+# FS = 1000 / np.median(np.diff(acc.t_utc_ms))
+#
+# SFT = signal.ShortTimeFFT(np.ones(int(FS * 8)), int(FS * 8), FS)
+# mag_stft = SFT.stft(acc.mag.values)
+#
+# T_lo, T_hi, f_lo, f_hi = SFT.extent(acc.dt_ms.shape[0])
+#
+# fig = make_subplots(rows=1, cols=1)#, shared_xaxes=True, vertical_spacing=0.012)
+#                         #row_heights=[0.24, 0.1, 0.24, 0.14, 0.1, 0.1])
+# fig.add_trace(go.Heatmap(
+#     x = np.linspace(T_lo, T_hi, mag_stft.shape[1]),
+#     y = np.linspace(f_lo, f_hi, mag_stft.shape[0]),
+#     z = np.log10(np.abs(mag_stft)),
+#     #zmin = -50,
+#     #zmax = 0,
+#     colorscale = "Viridis",
+#     colorbar = dict(title="dB", len=0.24, y=0.47),
+#     hovertemplate = "%{x:.2f}<br>%{y:.1f} Hz: %{z:.1f} dB<extra></extra>"), 1, 1)
+# fig.show()
