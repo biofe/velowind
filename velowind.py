@@ -52,11 +52,17 @@ class LazyDataDict(dict):
                 if f"{ride_id}/annotations.csv" in names
                 else None
             )
-            dat["pressure"] = (
-                read("pressure.csv") if f"{ride_id}/pressure.csv" in names else None
-            )
 
-            for k in ['acc', 'gps', 'snd', 'gyro', 'pressure']:
+            sensors = ['acc', 'gps', 'snd', 'gyro']
+            # not all smartphones have a barometer -> make it optional
+            p = read("pressure.csv") if f"{ride_id}/pressure.csv" in names else None
+            if p is not None:
+                dat["pressure"] = (
+                    p
+                )
+                sensors += ['pressure']
+
+            for k in sensors:
                 dat[k]["dt_ms"] = dat[k].loc[:, "t_utc_ms"] - dat[k].loc[0, "t_utc_ms"]
 
             v = dat["gps"].speed_mps.values
