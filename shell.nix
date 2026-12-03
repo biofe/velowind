@@ -54,6 +54,19 @@ let
             --replace-fail "numpy>=2.0.0,!=2.5.0" numpy
         '';
       });
+      # Not packaged in nixpkgs; build it ourselves from PyPI.
+      leuvenmapmatching = super.buildPythonPackage rec {
+        pname = "leuvenmapmatching";
+        version = "1.1.4";
+        pyproject = true;
+        src = super.fetchPypi {
+          inherit pname version;
+          hash = "sha256-eLVYRyp5MFNZ4IlMw7LsstNt+wjvJRZzFNNyZyk13+Q=";
+        };
+        build-system = [ super.setuptools ];
+        dependencies = [ super.numpy super.scipy ];
+        doCheck = false;
+      };
     };
   };
 in
@@ -73,6 +86,12 @@ pkgs.mkShell {
       ps.plotly
       ps.scikit-learn
       ps.anywidget
+      ps.torch
+
+      ps.osmnx
+      ps.geopandas
+      ps.rtree
+      ps.leuvenmapmatching
     ]))
   ];
 }
