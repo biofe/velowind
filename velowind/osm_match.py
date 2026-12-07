@@ -2,11 +2,10 @@
 Cycling comfort map: GPS + accelerometer rides -> OSM edges -> roughness per 25 m chunk.
 
 Per ride:
-  1. thin the 1 Hz GPS track and map-match it onto the OSM bike network (HMM)
-  2. resample the accelerometer to 1 m and give every metre a position
-     (interpolate lat/lon/speed from the GPS by time)
-  3. snap each metre onto the matched edges and find out which 25 m chunk
-     of that edge it lies on
+  1. thin the 1 Hz GPS track and map-match it onto the OSM bike network (HMM),
+     producing the ride's ride_checkpoints (see match_ride, persisted via db.save_ride)
+  2. project the raw accelerometer onto the matched route (db.project_sensor) and
+     resample it to 1 m along that route (resample_acc_dist)
 Then: aggregate all rides per chunk and save/plot.
 
 Needs: osmnx>=2, geopandas, shapely, numpy, pandas, matplotlib,
@@ -26,8 +25,6 @@ from shapely.ops import substring
 import subprocess
 import networkx as nx
 from sklearn.cluster import DBSCAN
-
-from .io import Rides
 
 # ---------------------------------------------------------------- settings
 CHUNK_M = 25            # length of the map chunks (20-50 m)
@@ -49,19 +46,26 @@ ox.settings.useful_tags_way = sorted(
 
 # ------------------------------------------------------------ your resampling
 def resample_acc_dist(df, sampling_distance=1):
-    """Aggregate the accelerometer data to one row per `sampling_distance` metres."""
-    bins = (df.dist_m / sampling_distance).astype(int)
-    out = df.groupby(bins).aggregate(
-        {
-            "t_utc_ms": "min",
-            "ax": "mean",
-            "ay": "mean",
-            "az": "mean",
-            "dt_ms": lambda x: max(x) - min(x),
-            "mag": lambda x: np.sqrt(np.mean(x**2)),  # RMS per metre = roughness
-            "dist_m": "min",
-        }
-    )
+    """Aggregate accelerometer data (already projected via db.project_sensor, so it
+    carries edge_id/offset_m/mapped_dist_m/velocity_mps) to one row per
+    `sampling_distance` metres along the ride's matched route."""
+    bins = (df.mapped_dist_m / sampling_distance).astype(int)
+    out = df.groupby(bins).agg(
+        t_utc_ms=("t_utc_ms", "min"),
+        ax=("ax", "mean"),
+        ay=("ay", "mean"),
+        az=("az", "mean"),
+        dt_ms=("dt_ms", lambda x: max(x) - min(x)),
+        mag=("mag", lambda x: np.sqrt(np.mean(x**2))),  # RMS per metre = roughness
+        mapped_dist_m=("mapped_dist_m", "min"),
+        edge_id=("edge_id", "first"),
+        offset_m=("offset_m", "first"),
+        velocity_mps=("velocity_mps", "mean"),
+    ).reset_index(drop=True)
+    out = out[out.velocity_mps >= MIN_KMH / 3.6]  # ignore metres while (almost) standing
+    out["chunk"] = (out.offset_m // CHUNK_M).astype(int)
+    out["chunk_id"] = out.edge_id + "_" + out.chunk.astype(str)
+    return out.reset_index(drop=True)
     return out.reset_index(drop=True)
 
 
@@ -251,73 +255,6 @@ def match_ride(gps, edges, hmm_map, synth_parent, crs):
     return pairs, checkpoint_rows
 
 
-# ------------------------------------------------------ snap metres to chunks
-def snap_points(acc1, edges, pairs, checkpoints, crs):
-    """Assign every 1 m accelerometer sample to a matched edge and a chunk on it.
-
-    Candidates are restricted to the edge(s) around the sample's position in the
-    route's checkpoint sequence (checkpoints = matched edge per thinned GPS fix, in
-    ride order), not every matched edge: a plain nearest-edge search can snap a
-    sample onto the wrong one of several matched edges that run close together at a
-    junction, even though the HMM travelled a different (correct) one at that point.
-    """
-    keep = [(a, b) in pairs for a, b in zip(edges.a, edges.b)]
-    route = edges[keep].reset_index(drop=True)
-    route = route.rename(columns={"length": "edge_length"})
-    route_by_pair = route.groupby(["a", "b"]).indices  # (a, b) -> row positions in route
-
-    pts = gpd.GeoDataFrame(
-        acc1, geometry=gpd.points_from_xy(acc1.lon, acc1.lat), crs=4326
-    ).to_crs(crs)
-
-    cp_dist = np.array([d for d, _ in checkpoints])
-    cp_edge = [e for _, e in checkpoints]
-    order = np.argsort(cp_dist)
-    cp_dist, cp_edge = cp_dist[order], [cp_edge[i] for i in order]
-
-    # which checkpoint is each sample closest to, in ride progress (not space)
-    nearest = np.searchsorted(cp_dist, pts.dist_m.values).clip(0, len(cp_dist) - 1)
-
-    parts = []
-    for n in np.unique(nearest):
-        window = set(cp_edge[max(n - 1, 0):min(n + 2, len(cp_edge))])
-        cand_pos = [i for pair in window for i in route_by_pair.get(pair, [])]
-        if not cand_pos:
-            continue
-        cand = route.iloc[sorted(set(cand_pos))][["edge_id", "edge_length", "geometry"]]
-        j = gpd.sjoin_nearest(
-            pts[nearest == n], cand, max_distance=SNAP_MAX_M, distance_col="snap_m",
-        )
-        j = j[~j.index.duplicated()]  # a metre equally close to two edges -> keep one
-        parts.append(j)
-
-    j = pd.concat(parts) if parts else pts.iloc[0:0].assign(edge_id=[], edge_length=[], snap_m=[])
-
-    edge_geoms = route.set_index("edge_id").geometry
-    g_geom = list(edge_geoms.loc[j.edge_id])
-    offset = np.array([g.project(p) for g, p in zip(g_geom, j.geometry)])  # metres along edge
-    offset = np.minimum(offset, j.edge_length.values - 1e-6)
-
-    j["chunk"] = (offset // CHUNK_M).astype(int)
-    j["chunk_id"] = j.edge_id + "_" + j.chunk.astype(str)
-    return j
-
-
-def process_ride(ride_id, gps, acc, hmm_map, synth_parent, edges, crs):
-    pairs, checkpoints = match_ride(gps, hmm_map, synth_parent, crs)
-
-    acc1 = resample_acc_dist(acc)  # one row per metre
-    g = gps[gps.accuracy_m <= MAX_GPS_ACC_M]
-    for col in ["lat", "lon", "kmh"]:  # position/speed for every metre, interpolated by time
-        acc1[col] = np.interp(acc1.t_utc_ms, g.t_utc_ms, g[col])
-    acc1 = acc1[acc1.t_utc_ms.between(g.t_utc_ms.min(), g.t_utc_ms.max())]
-    acc1 = acc1[acc1.kmh >= MIN_KMH]
-
-    j = snap_points(acc1, edges, pairs, checkpoints, crs)
-    j["ride_id"] = ride_id
-    return pd.DataFrame(j[["ride_id", "edge_id", "chunk", "chunk_id", "mag", "kmh", "snap_m"]])
-
-
 # ------------------------------------------------------------- aggregation
 def chunk_geometry(edge_geom, chunk):
     start = chunk * CHUNK_M
@@ -341,34 +278,3 @@ def aggregate(points, edges):
     ]
     chunks = chunks.join(e[[t for t in TAGS if t in e.columns]], on="edge_id")
     return gpd.GeoDataFrame(chunks, geometry="geometry", crs=edges.crs)
-
-
-if __name__ == "__main__":
-    r = Rides()
-    r.ride = ("f09a87a2-8ab3-473b-9c88-af8945638a61", "20261119-2126Z-xdmt")
-    rides = r.geo_output_ride()
-
-    all_chunks = []
-
-    for cid, cluster_rides_ in cluster_rides(rides).items():
-        print(f"cluster {cid}: {len(cluster_rides_)} rides")
-        Gp = load_graph(cluster_rides_, name=f"cluster_{cid}")
-        crs = Gp.graph["crs"]
-        edges = make_edges(Gp)
-        hmm_map, synth_parent = make_hmm_map(Gp)
-
-        pts = []
-        for ride_id, (gps, acc) in cluster_rides_.items():
-            try:
-                pts.append(process_ride(ride_id, gps, acc, hmm_map, synth_parent, edges, crs))
-            except Exception as err:
-                print(f"  {ride_id}: FAILED -> {err}")
-        if not pts:
-            continue
-        points = pd.concat(pts, ignore_index=True)
-        chunks = aggregate(points, edges)
-        all_chunks.append(chunks.to_crs(4326))   # clusters can lie in different UTM zones
-
-    chunks = pd.concat(all_chunks, ignore_index=True)
-    chunks = gpd.GeoDataFrame(chunks, geometry="geometry", crs=4326)
-    chunks.to_file("comfort_chunks.gpkg", driver="GPKG")
