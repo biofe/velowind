@@ -152,3 +152,47 @@ def load_edges(conn, cluster_id=None):
     return gpd.GeoDataFrame(df, geometry="geometry", crs=4326)
 
 
+def resolve_track_position(conn, ride_id, mapped_dist_m):
+    """Vectorized: map an array of mapped_dist_m values (along the ride's matched
+    route) to their (edge_id, offset_m)."""
+    cp = load_checkpoints(conn, ride_id)
+    new_edge = cp.edge_id != cp.edge_id.shift()
+    seq = cp.loc[new_edge, ["edge_id", "forward", "mapped_dist_m", "offset_m"]].reset_index(drop=True)
+
+    placeholders = ",".join("?" * len(seq))
+    lengths = pd.read_sql_query(
+        f"SELECT edge_id, length FROM edges WHERE edge_id IN ({placeholders})",
+        conn, params=list(seq.edge_id),
+    ).set_index("edge_id")["length"]
+    seq["length"] = lengths.loc[seq.edge_id].values
+
+    # the first checkpoint on this edge is rarely exactly at its a-end (offset 0) --
+    # back it out to the edge's true mapped_dist_m boundary using that checkpoint's
+    # own offset_m, rather than assuming "first checkpoint == edge start".
+    fwd = seq.forward.values.astype(bool)
+    seq["start"] = np.where(
+        fwd, seq.mapped_dist_m - seq.offset_m, seq.mapped_dist_m + seq.offset_m - seq.length
+    )
+
+    target = np.asarray(mapped_dist_m)
+    idx = np.clip(np.searchsorted(seq.start.values, target, side="right") - 1, 0, len(seq) - 1)
+    sel = seq.iloc[idx]
+    rel = target - sel.start.values
+    offset_m = np.where(sel.forward.values.astype(bool), rel, sel.length.values - rel)
+    return pd.DataFrame({"edge_id": sel.edge_id.values, "offset_m": offset_m})
+
+
+def project_sensor(conn, ride_id, df, gps):
+    """Project a raw, un-resampled sensor dataframe (every row, not pre-binned) onto
+    the ride's stored matched track: adds edge_id/offset_m/mapped_dist_m/velocity_mps
+    per row. Rows outside the checkpoints' time range (ride not matched there, or
+    sensor recorded slightly before/after GPS lock) are dropped."""
+    cp = load_checkpoints(conn, ride_id)
+    df = df[df.t_utc_ms.between(cp.t_utc_ms.min(), cp.t_utc_ms.max())].copy()
+    df["velocity_mps"] = np.interp(df.t_utc_ms, gps.t_utc_ms, gps.speed_mps)
+    df["mapped_dist_m"] = np.interp(df.t_utc_ms, cp.t_utc_ms, cp.mapped_dist_m)
+    pos = resolve_track_position(conn, ride_id, df.mapped_dist_m.values)
+    df["edge_id"] = pos.edge_id.values
+    df["offset_m"] = pos.offset_m.values
+    return df
+

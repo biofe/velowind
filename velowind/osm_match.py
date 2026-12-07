@@ -211,36 +211,42 @@ def match_ride(gps, edges, hmm_map, synth_parent, crs):
     nodes = matcher.path_pred_onlynodes
     pairs = {canon(u, v) for u, v in zip(nodes[:-1], nodes[1:]) if u != v}
 
-    # (a, b) -> (edge_id, a->b oriented geometry); assumes no parallel (a, b) edges
-    edge_lookup = edges.drop_duplicates(["a", "b"]).set_index(["a", "b"])[["edge_id", "geometry"]]
+    # (a, b) -> (edge_id, a->b oriented geometry, length); assumes no parallel (a, b) edges
+    edge_lookup = edges.drop_duplicates(["a", "b"]).set_index(["a", "b"])[["edge_id", "geometry", "length"]]
 
     def node_point(node_id):
         lat, lon = hmm_map.node_coordinates(node_id)
         return Point(lon, lat)
 
     checkpoint_rows = []
-    mapped_dist_m = 0.0
+    base_dist_m = 0.0          # length of all canonical edges already completed
+    prev_edge_id, prev_length = None, None
     for m in matcher.lattice_best:
         if m.edge_m.l2 is None:
             continue
-        p1, p2 = node_point(m.edge_m.l1), node_point(m.edge_m.l2)
-        mapped_dist_m += p1.distance(p2)
+        a, b = canon(m.edge_m.l1, m.edge_m.l2)
+        edge_id, geom, length = edge_lookup.loc[(a, b)]
+        if edge_id != prev_edge_id:
+            if prev_edge_id is not None:
+                base_dist_m += prev_length
+            prev_edge_id, prev_length = edge_id, length
 
         if m.obs_ne != 0:
-            continue  # non-emitting hop: moved the running total on, nothing to record
+            continue  # non-emitting hop: no GPS fix to record here
 
-        a, b = canon(m.edge_m.l1, m.edge_m.l2)
-        edge_id, geom = edge_lookup.loc[(a, b)]
+        p1, p2 = node_point(m.edge_m.l1), node_point(m.edge_m.l2)
+        forward = geom.project(p1) <= geom.project(p2)
         idx = min(m.obs, len(g) - 1)
+        offset_m = geom.project(xy.iloc[idx])
         checkpoint_rows.append({
             "t_utc_ms": int(g.t_utc_ms.iloc[idx]),
             "raw_dist_m": float(g.dist_m.iloc[idx]),
             "lat": float(g.lat.iloc[idx]),
             "lon": float(g.lon.iloc[idx]),
             "edge_id": edge_id,
-            "forward": int(geom.project(p1) <= geom.project(p2)),
-            "offset_m": float(geom.project(xy.iloc[idx])),
-            "mapped_dist_m": mapped_dist_m,
+            "forward": int(forward),
+            "offset_m": float(offset_m),
+            "mapped_dist_m": base_dist_m + (offset_m if forward else length - offset_m),
         })
     return pairs, checkpoint_rows
 
