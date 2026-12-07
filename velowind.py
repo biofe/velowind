@@ -4,11 +4,14 @@ import io, json, zipfile
 
 import numpy as np
 import pandas as pd
+import scipy as sci
 from scipy import signal
 
 import plotly.graph_objects as go
 
 DATA_PATH = Path("data", "dataset")
+
+GRAVITY = sci.constants.g
 
 DEVICES = os.listdir(DATA_PATH)
 RIDES = {}
@@ -71,7 +74,7 @@ class LazyDataDict(dict):
             dat["gps"]["kmh"] = dat["gps"].speed_mps * 3.6
             dat["gps"]["elev_m"] = dat["gps"].alt_m.rolling(15, center=True, min_periods=1).median()
 
-            dat["acc"]["mag"] = np.sqrt(dat["acc"].ax**2 + dat["acc"].ay**2 + dat["acc"].az**2)
+            dat["acc"]["mag"] = np.sqrt(np.abs(dat["acc"].ax**2 + dat["acc"].ay**2 + dat["acc"].az**2 - GRAVITY**2))
 
             to_dist = lambda t: np.interp(t, dat["gps"].dt_ms, dat["gps"].dist_m)
             # to_kmh = lambda t: np.interp(t, dat["gps"].dt_s, dat["gps"].kmh) # Keep this line for later use
@@ -212,6 +215,13 @@ class Rides:
         """
         self._iter = 0
         return {r.name: (r.data["gps"], r.data["acc"]) for r in self}
+
+    def geo_output_ride(self):
+        """Format gps and acc data for osm interface
+
+        returns {ride_id: (gps_df, acc_df)}
+        """
+        return {self.name: (self.data["gps"], self.data["acc"])}
 
 
     def mk_plot(self, color=None, label=None, palette=None, gps=None):
