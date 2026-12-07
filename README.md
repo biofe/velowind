@@ -26,8 +26,10 @@ velowind/
   io.py         # Rides / LazyDataDict: load ride zips into pandas DataFrames
   osm_match.py  # OSM graph loading, HMM map-matching, chunk aggregation pipeline
   db.py         # SQLite persistence: edges/rides/ride_checkpoints, project_sensor()
+  roughness.py  # velocity-normalized roughness scoring, cross-ride merge, folium plot
   cli.py        # `velowind match` / `velowind export` entrypoint
-TRACK_DB_PLAN.md # design + migration plan the persistence layer above implements
+TRACK_DB_PLAN.md  # design + migration plan the persistence layer above implements
+ROUGHNESS_PLAN.md # design for the velocity-normalized roughness scoring above
 velowind.sqlite # the persisted track DB (gitignored, built by `velowind match`)
 osm/            # cached OSM extracts per ride cluster (gitignored, built on demand)
 ```
@@ -113,6 +115,43 @@ aggregate (today's 1 m roughness RMS for accelerometer, via
 `osm_match.resample_acc_dist`) is a separate step layered on top, left open for
 sensors that need a different resolution (e.g. sound, for car-pass detection).
 
+## Velocity-normalized roughness
+
+The raw RMS accelerometer magnitude (`comfort_chunks.gpkg`'s `roughness_median`/
+`roughness_p90`) isn't comparable across rides taken at different speeds: the same
+road surface produces a larger measured RMS at higher speed. `velowind/roughness.py`
+adds a velocity-normalized score on top, as standalone functions for
+notebook/interactive use (no CLI wiring — the normalization formula is meant to be
+tuned, not fixed into a pipeline yet):
+
+```python
+from velowind import db, Rides
+from velowind.osm_match import resample_acc_dist
+from velowind.roughness import (
+    compute_roughness, merge_segment_roughness, attach_chunk_geometry, plot_roughness_map,
+)
+
+conn = db.connect("velowind.sqlite")
+r = Rides()
+r.ride = (device_id, ride_name)
+proj = db.project_sensor(conn, ride_id, r.data["acc"], r.data["gps"])
+binned = compute_roughness(resample_acc_dist(proj))   # roughness = mag / velocity_mps ** velocity_exponent
+binned["ride_id"] = ride_id
+# concat across rides, then:
+merged = merge_segment_roughness(points)              # one row per chunk_id, median/p90/mean + n_rides
+chunks = attach_chunk_geometry(merged, edges).to_crs(4326)
+plot_roughness_map(chunks)                            # folium map, segments colored by score
+```
+
+`velocity_exponent` (default 2, from the `v² · z''(x)` chain-rule argument for a
+rigid-contact accelerometer) is a free parameter rather than a constant: phone
+mount position varies per ride and changes how strongly road vibration couples in,
+so the right exponent isn't fixed. See `ROUGHNESS_PLAN.md` for the full rationale,
+including an empirical note that on the current dataset (mixed mount positions
+across rides) correlation between score and velocity is minimized closer to
+`velocity_exponent≈0.5`, not the physically-derived default of 2 — worth
+experimenting with per ride/mount position rather than trusting the default blindly.
+
 ## Status
 
 The full `TRACK_DB_PLAN.md` migration is implemented: `velowind/` is a package
@@ -120,3 +159,7 @@ The full `TRACK_DB_PLAN.md` migration is implemented: `velowind/` is a package
 generic `project_sensor`, and `match`/`export` CLI described above. See
 `TRACK_DB_PLAN.md` for the design rationale, schema, and algorithms if you're
 changing any of this.
+
+`ROUGHNESS_PLAN.md`'s velocity-normalized roughness scoring is also implemented
+(`velowind/roughness.py`) and verified end-to-end against the full `velowind.sqlite`
+(107 rides, both clusters) — see that file for the design rationale.
