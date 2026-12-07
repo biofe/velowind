@@ -20,7 +20,7 @@ import osmnx as ox
 import pandas as pd
 from leuvenmapmatching.map.inmem import InMemMap
 from leuvenmapmatching.matcher.distance import DistanceMatcher
-from shapely.geometry import LineString
+from shapely.geometry import LineString, Point
 from shapely.ops import substring
 
 import subprocess
@@ -175,17 +175,16 @@ def make_hmm_map(Gp, max_edge_m=HMM_MAX_EDGE_M):
 
 
 # ------------------------------------------------------------- map matching
-def match_ride(gps, hmm_map, synth_parent, crs):
-    """Map-match the GPS track.
+def match_ride(gps, edges, hmm_map, synth_parent, crs):
+    """Map-match the GPS track onto `edges` (one cluster's OSM edges, a→b oriented,
+    same projected `crs` as the HMM map).
 
     Returns:
       pairs: the set of (a, b) node pairs (original, pre-subdivision OSM edges) the
         ride travelled.
-      checkpoints: list of (dist_m, (a, b)) giving the matched edge at each thinned
-        GPS fix, in ride order. Used by snap_points to know which edge is "in effect"
-        at a given point along the ride, instead of just picking whatever matched
-        edge happens to be geometrically closest (which can be the wrong one at a
-        junction where several matched edges run close together).
+      checkpoint_rows: list of dicts, one per true (emitting) GPS fix, in ride order,
+        ready for db.save_ride's `checkpoints` argument -- t_utc_ms, raw_dist_m, lat,
+        lon, edge_id, forward, offset_m, mapped_dist_m.
     """
     g = gps[gps.accuracy_m <= MAX_GPS_ACC_M]
     g = g.loc[(g.dist_m // THIN_M).drop_duplicates().index].reset_index(drop=True)  # one fix per THIN_M metres
@@ -212,12 +211,38 @@ def match_ride(gps, hmm_map, synth_parent, crs):
     nodes = matcher.path_pred_onlynodes
     pairs = {canon(u, v) for u, v in zip(nodes[:-1], nodes[1:]) if u != v}
 
-    checkpoints = [
-        (g.dist_m.iloc[min(m.obs, len(g) - 1)], canon(m.edge_m.l1, m.edge_m.l2))
-        for m in matcher.lattice_best
-        if m.obs_ne == 0 and m.edge_m.l2 is not None  # one true (emitting) state per GPS fix
-    ]
-    return pairs, checkpoints
+    # (a, b) -> (edge_id, a->b oriented geometry); assumes no parallel (a, b) edges
+    edge_lookup = edges.drop_duplicates(["a", "b"]).set_index(["a", "b"])[["edge_id", "geometry"]]
+
+    def node_point(node_id):
+        lat, lon = hmm_map.node_coordinates(node_id)
+        return Point(lon, lat)
+
+    checkpoint_rows = []
+    mapped_dist_m = 0.0
+    for m in matcher.lattice_best:
+        if m.edge_m.l2 is None:
+            continue
+        p1, p2 = node_point(m.edge_m.l1), node_point(m.edge_m.l2)
+        mapped_dist_m += p1.distance(p2)
+
+        if m.obs_ne != 0:
+            continue  # non-emitting hop: moved the running total on, nothing to record
+
+        a, b = canon(m.edge_m.l1, m.edge_m.l2)
+        edge_id, geom = edge_lookup.loc[(a, b)]
+        idx = min(m.obs, len(g) - 1)
+        checkpoint_rows.append({
+            "t_utc_ms": int(g.t_utc_ms.iloc[idx]),
+            "raw_dist_m": float(g.dist_m.iloc[idx]),
+            "lat": float(g.lat.iloc[idx]),
+            "lon": float(g.lon.iloc[idx]),
+            "edge_id": edge_id,
+            "forward": int(geom.project(p1) <= geom.project(p2)),
+            "offset_m": float(geom.project(xy.iloc[idx])),
+            "mapped_dist_m": mapped_dist_m,
+        })
+    return pairs, checkpoint_rows
 
 
 # ------------------------------------------------------ snap metres to chunks
