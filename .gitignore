@@ -1,0 +1,12 @@
+.direnv
+.env
+.envrc
+.ipynb_checkpoints
+__pycache__
+cache
+comfort_chunks.gpks
+data
+osm
+screenshots
+rides_felix
+rides_analysis
