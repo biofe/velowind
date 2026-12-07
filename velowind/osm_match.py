@@ -27,7 +27,7 @@ import subprocess
 import networkx as nx
 from sklearn.cluster import DBSCAN
 
-from velowind import Rides
+from .io import Rides
 
 # ---------------------------------------------------------------- settings
 CHUNK_M = 25            # length of the map chunks (20-50 m)
