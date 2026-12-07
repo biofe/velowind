@@ -6,6 +6,7 @@ __pycache__
 cache
 
 comfort_chunks.gpkg
+velowind.sqlite
 
 data
 osm
