@@ -176,9 +176,19 @@ def make_hmm_map(Gp, max_edge_m=HMM_MAX_EDGE_M):
 
 # ------------------------------------------------------------- map matching
 def match_ride(gps, hmm_map, synth_parent, crs):
-    """Map-match the GPS track. Returns the set of (a, b) node pairs the ride travelled."""
+    """Map-match the GPS track.
+
+    Returns:
+      pairs: the set of (a, b) node pairs (original, pre-subdivision OSM edges) the
+        ride travelled.
+      checkpoints: list of (dist_m, (a, b)) giving the matched edge at each thinned
+        GPS fix, in ride order. Used by snap_points to know which edge is "in effect"
+        at a given point along the ride, instead of just picking whatever matched
+        edge happens to be geometrically closest (which can be the wrong one at a
+        junction where several matched edges run close together).
+    """
     g = gps[gps.accuracy_m <= MAX_GPS_ACC_M]
-    g = g.loc[(g.dist_m // THIN_M).drop_duplicates().index]  # one fix per THIN_M metres
+    g = g.loc[(g.dist_m // THIN_M).drop_duplicates().index].reset_index(drop=True)  # one fix per THIN_M metres
 
     xy = gpd.GeoSeries(gpd.points_from_xy(g.lon, g.lat), crs=4326).to_crs(crs)
     path = list(zip(xy.y, xy.x))
@@ -195,34 +205,66 @@ def match_ride(gps, hmm_map, synth_parent, crs):
     states, last_idx = matcher.match(path)
     if last_idx < len(path) - 1:
         print(f"  warning: only matched {last_idx + 1} of {len(path)} GPS fixes")
+
+    def canon(u, v):
+        return synth_parent.get(u) or synth_parent.get(v) or (min(u, v), max(u, v))
+
     nodes = matcher.path_pred_onlynodes
-    pairs = set()
-    for u, v in zip(nodes[:-1], nodes[1:]):
-        if u == v:
-            continue
-        # a hop touching a synthetic (stepping-stone) node belongs to the original
-        # edge it was cut from, not to the synthetic node itself
-        pairs.add(synth_parent.get(u) or synth_parent.get(v) or (min(u, v), max(u, v)))
-    return pairs
+    pairs = {canon(u, v) for u, v in zip(nodes[:-1], nodes[1:]) if u != v}
+
+    checkpoints = [
+        (g.dist_m.iloc[min(m.obs, len(g) - 1)], canon(m.edge_m.l1, m.edge_m.l2))
+        for m in matcher.lattice_best
+        if m.obs_ne == 0 and m.edge_m.l2 is not None  # one true (emitting) state per GPS fix
+    ]
+    return pairs, checkpoints
 
 
 # ------------------------------------------------------ snap metres to chunks
-def snap_points(acc1, edges, pairs, crs):
-    """Assign every 1 m accelerometer sample to a matched edge and a chunk on it."""
+def snap_points(acc1, edges, pairs, checkpoints, crs):
+    """Assign every 1 m accelerometer sample to a matched edge and a chunk on it.
+
+    Candidates are restricted to the edge(s) around the sample's position in the
+    route's checkpoint sequence (checkpoints = matched edge per thinned GPS fix, in
+    ride order), not every matched edge: a plain nearest-edge search can snap a
+    sample onto the wrong one of several matched edges that run close together at a
+    junction, even though the HMM travelled a different (correct) one at that point.
+    """
     keep = [(a, b) in pairs for a, b in zip(edges.a, edges.b)]
     route = edges[keep].reset_index(drop=True)
+    route = route.rename(columns={"length": "edge_length"})
+    route_by_pair = route.groupby(["a", "b"]).indices  # (a, b) -> row positions in route
 
     pts = gpd.GeoDataFrame(
         acc1, geometry=gpd.points_from_xy(acc1.lon, acc1.lat), crs=4326
     ).to_crs(crs)
-    j = gpd.sjoin_nearest(
-        pts, route[["edge_id", "length", "geometry"]].rename(columns={"length": "edge_length"}),
-        max_distance=SNAP_MAX_M, distance_col="snap_m",
-    )
-    j = j[~j.index.duplicated()]  # a metre equally close to two edges -> keep one
 
-    edge_geoms = list(route.geometry.loc[j.index_right])
-    offset = np.array([g.project(p) for g, p in zip(edge_geoms, j.geometry)])  # metres along edge
+    cp_dist = np.array([d for d, _ in checkpoints])
+    cp_edge = [e for _, e in checkpoints]
+    order = np.argsort(cp_dist)
+    cp_dist, cp_edge = cp_dist[order], [cp_edge[i] for i in order]
+
+    # which checkpoint is each sample closest to, in ride progress (not space)
+    nearest = np.searchsorted(cp_dist, pts.dist_m.values).clip(0, len(cp_dist) - 1)
+
+    parts = []
+    for n in np.unique(nearest):
+        window = set(cp_edge[max(n - 1, 0):min(n + 2, len(cp_edge))])
+        cand_pos = [i for pair in window for i in route_by_pair.get(pair, [])]
+        if not cand_pos:
+            continue
+        cand = route.iloc[sorted(set(cand_pos))][["edge_id", "edge_length", "geometry"]]
+        j = gpd.sjoin_nearest(
+            pts[nearest == n], cand, max_distance=SNAP_MAX_M, distance_col="snap_m",
+        )
+        j = j[~j.index.duplicated()]  # a metre equally close to two edges -> keep one
+        parts.append(j)
+
+    j = pd.concat(parts) if parts else pts.iloc[0:0].assign(edge_id=[], edge_length=[], snap_m=[])
+
+    edge_geoms = route.set_index("edge_id").geometry
+    g_geom = list(edge_geoms.loc[j.edge_id])
+    offset = np.array([g.project(p) for g, p in zip(g_geom, j.geometry)])  # metres along edge
     offset = np.minimum(offset, j.edge_length.values - 1e-6)
 
     j["chunk"] = (offset // CHUNK_M).astype(int)
@@ -231,7 +273,7 @@ def snap_points(acc1, edges, pairs, crs):
 
 
 def process_ride(ride_id, gps, acc, hmm_map, synth_parent, edges, crs):
-    pairs = match_ride(gps, hmm_map, synth_parent, crs)
+    pairs, checkpoints = match_ride(gps, hmm_map, synth_parent, crs)
 
     acc1 = resample_acc_dist(acc)  # one row per metre
     g = gps[gps.accuracy_m <= MAX_GPS_ACC_M]
@@ -240,7 +282,7 @@ def process_ride(ride_id, gps, acc, hmm_map, synth_parent, edges, crs):
     acc1 = acc1[acc1.t_utc_ms.between(g.t_utc_ms.min(), g.t_utc_ms.max())]
     acc1 = acc1[acc1.kmh >= MIN_KMH]
 
-    j = snap_points(acc1, edges, pairs, crs)
+    j = snap_points(acc1, edges, pairs, checkpoints, crs)
     j["ride_id"] = ride_id
     return pd.DataFrame(j[["ride_id", "edge_id", "chunk", "chunk_id", "mag", "kmh", "snap_m"]])
 
