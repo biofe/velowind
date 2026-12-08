@@ -54,23 +54,35 @@ def attach_chunk_geometry(merged, edges):
     merged["geometry"] = [
         chunk_geometry(e.geometry[eid], c) for eid, c in zip(merged.edge_id, merged.chunk)
     ]
+    # a chunk/offset landing right at (or past) an edge's true length -- floating-point
+    # noise from map-matching -- makes substring() collapse to a single Point instead
+    # of a short LineString; drop those, they carry no usable segment geometry.
+    merged = merged[merged.geometry.apply(lambda g: g.geom_type == "LineString")]
     merged = merged.join(e[[t for t in TAGS if t in e.columns]], on="edge_id")
     import geopandas as gpd
     return gpd.GeoDataFrame(merged, geometry="geometry", crs=edges.crs)
 
 
-def plot_roughness_map(chunks, score_col="roughness_median", tiles="OpenStreetMap", attr=None):
+def plot_roughness_map(chunks, score_col="roughness_median", tiles="OpenStreetMap", attr=None,
+                        vmax_quantile=0.95):
     """folium.Map with each chunk's segment colored by `score_col` (linear
     colormap via branca, with a legend). `chunks` must already be in EPSG:4326
     (reproject with .to_crs(4326) first if it came out of attach_chunk_geometry in
     a projected CRS). Returns the folium.Map object (renders inline in Jupyter);
-    does not save or call .show()."""
+    does not save or call .show().
+
+    `vmax_quantile`: the colormap's upper end is clamped to this quantile of
+    `score_col` (default 0.95) rather than the raw max, so a single outlier chunk
+    doesn't wash out the color scale -- chunks above it just show as the top color.
+    Pass 1.0 to use the raw max instead.
+    """
     import folium
     import branca.colormap as cm
 
     values = chunks[score_col]
     colormap = cm.LinearColormap(
-        ["#2c7bb6", "#ffff8c", "#d7191c"], vmin=float(values.min()), vmax=float(values.max()),
+        ["#2c7bb6", "#ffff8c", "#d7191c"],
+        vmin=float(values.min()), vmax=float(values.quantile(vmax_quantile)),
     )
     bounds = chunks.total_bounds  # [minx, miny, maxx, maxy] in lon/lat
     m = folium.Map(
