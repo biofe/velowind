@@ -59,7 +59,7 @@ def attach_chunk_geometry(merged, edges):
     return gpd.GeoDataFrame(merged, geometry="geometry", crs=edges.crs)
 
 
-def plot_roughness_map(chunks, score_col="roughness_median", tiles="OpenStreetMap"):
+def plot_roughness_map(chunks, score_col="roughness_median", tiles="OpenStreetMap", attr=None):
     """folium.Map with each chunk's segment colored by `score_col` (linear
     colormap via branca, with a legend). `chunks` must already be in EPSG:4326
     (reproject with .to_crs(4326) first if it came out of attach_chunk_geometry in
@@ -75,7 +75,7 @@ def plot_roughness_map(chunks, score_col="roughness_median", tiles="OpenStreetMa
     bounds = chunks.total_bounds  # [minx, miny, maxx, maxy] in lon/lat
     m = folium.Map(
         location=[(bounds[1] + bounds[3]) / 2, (bounds[0] + bounds[2]) / 2],
-        zoom_start=13, tiles=tiles,
+        zoom_start=13, tiles=tiles, attr=attr,
     )
     folium.GeoJson(
         chunks,
